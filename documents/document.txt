@@ -1,0 +1,617 @@
+# SyncPlayer for Android 技术设计文档
+
+## 1. 项目目标
+
+SyncPlayer 是一个 Android 应用，用来从局域网 SMB 共享文件夹中流式播放视频，并根据同目录下的脚本文件同步控制 U.F.O. TW 设备。
+
+核心目标：
+
+- 从 Windows 共享文件夹或 NAS 读取视频文件。
+- 支持 SMB 目录浏览，不需要先把视频下载到手机。
+- 自动匹配同名脚本文件，例如 `.funscript`、`.csv`、`.vorze.csv`。
+- 用 ExoPlayer 播放 SMB 视频流。
+- 根据视频播放时间，把脚本动作转换成 U.F.O. TW 的旋转速度和方向。
+- 通过 Intiface Central / Buttplug WebSocket 控制设备。
+
+MVP 阶段的重点是验证端到端链路：
+
+`SMB 视频 -> 脚本加载 -> 视频播放时间 -> 同步引擎 -> Intiface -> U.F.O. TW`
+
+---
+
+## 2. 面向新手的开发工具清单
+
+如果你没有 Android 开发经验，需要先准备这些工具。
+
+### 必需工具
+
+| 工具 | 用途 |
+|------|------|
+| Android Studio | 编写、运行、调试 Android App |
+| Android SDK | Android 构建与设备调试工具，随 Android Studio 安装 |
+| Kotlin | App 主要开发语言，Android Studio 内置支持 |
+| Git | 版本管理，方便回退和保存开发进度 |
+| Android 真机 | 测试 SMB、网络、视频播放和设备连接 |
+| USB 数据线或无线调试 | 把 App 安装到手机并查看日志 |
+
+### 测试环境
+
+| 工具/设备 | 用途 |
+|-----------|------|
+| Windows 共享文件夹或 NAS | 提供 SMB 视频和脚本文件 |
+| Intiface Central | 负责通过 BLE 连接 U.F.O. TW，并暴露 Buttplug WebSocket 接口 |
+| U.F.O. TW | 最终控制目标设备 |
+| VLC | 验证视频文件本身是否可播放 |
+| WebSocket 测试工具 | 单独测试 Intiface WebSocket 连接 |
+
+### 初学者推荐顺序
+
+1. 安装 Android Studio。
+2. 创建一个最简单的 Kotlin + Compose App，并在真机上运行。
+3. 设置一个 Windows 共享文件夹，放入一个视频和一个同名脚本。
+4. 安装并运行 Intiface Central。
+5. 确认 U.F.O. TW 能被 Intiface 扫描并连接。
+6. 开始开发 SyncPlayer。
+
+---
+
+## 3. 技术选型
+
+| 项目 | 选择 |
+|------|------|
+| 目标平台 | Android 10+，API 29+ |
+| 开发语言 | Kotlin |
+| UI 框架 | Jetpack Compose |
+| 架构 | MVVM + Clean Architecture |
+| 视频播放 | AndroidX Media3 ExoPlayer |
+| SMB 访问 | jcifs-ng |
+| 脚本解析 | kotlinx.serialization + CSV parser |
+| 设备控制 | Intiface Central + Buttplug WebSocket |
+| 异步处理 | Kotlin Coroutines + Flow |
+| 依赖注入 | Hilt，MVP 初期也可先不用 |
+
+---
+
+## 4. 总体架构
+
+采用三层结构，依赖方向从外向内。
+
+```text
+Presentation Layer
+- Compose Screens
+- ViewModels
+- UI State
+
+Domain Layer
+- Entity / Domain Models
+- Repository Interfaces
+- Use Cases
+- SyncEngine
+
+Data Layer
+- SMB Repository Implementation
+- Script Repository Implementation
+- ExoPlayer SMB DataSource
+- Buttplug / Intiface Device Controller
+```
+
+Domain 层不依赖 Android UI，也不直接依赖 SMB、ExoPlayer 或 WebSocket。这样同步算法可以独立测试。
+
+---
+
+## 5. 用户流程
+
+### 5.1 首次使用
+
+1. 用户打开 App。
+2. 输入 SMB 主机、共享名、用户名、密码。
+3. 点击测试连接。
+4. 连接成功后进入文件浏览界面。
+5. 用户打开 Intiface Central，并连接 U.F.O. TW。
+6. App 连接 Intiface WebSocket。
+7. App 扫描并选择设备。
+
+### 5.2 播放同步
+
+1. 用户在 SMB 浏览器中选择视频。
+2. App 查找同名脚本文件。
+3. App 加载脚本并解析成时间轴动作。
+4. ExoPlayer 从 SMB 流式播放视频。
+5. SyncEngine 每 50ms 获取当前播放时间。
+6. SyncEngine 找到当前时间附近的脚本动作。
+7. App 把动作转换为旋转命令，发送给 Intiface。
+8. Intiface 通过 BLE 控制 U.F.O. TW。
+
+---
+
+## 6. 页面设计
+
+| 页面 | 功能 |
+|------|------|
+| SmbConfigScreen | 输入 SMB 配置，测试连接，保存配置 |
+| BrowserScreen | 浏览 SMB 文件夹，显示视频和脚本匹配状态 |
+| DeviceScreen | 连接 Intiface，扫描设备，选择 U.F.O. TW |
+| PlayerScreen | 播放视频，显示脚本状态、设备状态、同步状态 |
+| SettingsScreen | 配置同步偏移、Intiface 地址、调试选项 |
+
+MVP 可以先只做前四个页面。
+
+---
+
+## 7. Domain Layer 设计
+
+### 7.1 实体模型
+
+```kotlin
+data class MediaFile(
+    val name: String,
+    val path: String,
+    val size: Long,
+    val isDirectory: Boolean,
+    val lastModified: Long
+)
+
+data class ScriptAction(
+    val atMs: Long,
+    val position: Int
+)
+
+data class Script(
+    val videoName: String,
+    val actions: List<ScriptAction>,
+    val format: ScriptFormat
+)
+
+enum class ScriptFormat {
+    FUNSCRIPT,
+    CSV,
+    VORZE_CSV
+}
+
+data class DeviceInfo(
+    val index: Int,
+    val name: String,
+    val displayName: String
+)
+
+data class DeviceState(
+    val name: String?,
+    val isConnected: Boolean,
+    val batteryLevel: Int?,
+    val currentSpeed: Float,
+    val clockwise: Boolean
+)
+
+data class PlayerState(
+    val isPlaying: Boolean,
+    val currentPositionMs: Long,
+    val durationMs: Long,
+    val bufferedPositionMs: Long
+)
+```
+
+### 7.2 Repository 接口
+
+```kotlin
+interface SmbRepository {
+    suspend fun connect(config: SmbConfig): Result<Unit>
+    suspend fun listDirectory(path: String): Result<List<MediaFile>>
+    suspend fun open(path: String, offset: Long = 0): Result<InputStream>
+    suspend fun getFileSize(path: String): Result<Long>
+    suspend fun exists(path: String): Boolean
+}
+
+data class SmbConfig(
+    val host: String,
+    val share: String,
+    val username: String,
+    val password: String,
+    val domain: String = ""
+)
+
+interface ScriptRepository {
+    suspend fun findScriptForVideo(videoPath: String): Result<String?>
+    suspend fun loadScript(videoPath: String): Result<Script>
+}
+
+interface DeviceRepository {
+    suspend fun connectToServer(url: String): Result<Unit>
+    suspend fun startScanning(): Flow<List<DeviceInfo>>
+    suspend fun connectDevice(deviceIndex: Int): Result<Unit>
+    suspend fun disconnectDevice(): Result<Unit>
+    suspend fun sendRotate(speed: Float, clockwise: Boolean): Result<Unit>
+    suspend fun stop(): Result<Unit>
+}
+```
+
+---
+
+## 8. 同步引擎设计
+
+SyncEngine 是项目最重要的业务模块。它只负责一件事：把视频时间转换成设备命令。
+
+### 8.1 输入
+
+- 当前视频时间，单位毫秒。
+- 已解析的脚本动作列表。
+- 可选的同步偏移，例如 `+100ms` 或 `-200ms`。
+
+### 8.2 输出
+
+- 旋转速度：`0.0f` 到 `1.0f`。
+- 旋转方向：`clockwise = true / false`。
+
+### 8.3 映射策略
+
+U.F.O. TW 是 Rotator，不是 Stroker，所以不能直接表现上下位移。MVP 使用以下映射：
+
+| 脚本字段 | 设备含义 |
+|----------|----------|
+| `pos` 0-100 | 旋转速度 0.0-1.0 |
+| `pos` 上升 | 顺时针 |
+| `pos` 下降 | 逆时针 |
+| 双旋转器 | Index 0 和 Index 1 同时发送 |
+
+### 8.4 伪代码
+
+```kotlin
+class SyncEngine(
+    private val script: Script,
+    private val deviceRepository: DeviceRepository
+) {
+    private var currentIndex = 0
+    private var lastSpeed = -1f
+    private var lastClockwise = true
+    var offsetMs: Long = 0
+
+    suspend fun onPositionUpdate(positionMs: Long) {
+        val targetMs = positionMs + offsetMs
+        val actions = script.actions
+        if (actions.isEmpty()) return
+
+        while (currentIndex < actions.size && actions[currentIndex].atMs < targetMs) {
+            currentIndex++
+        }
+
+        if (currentIndex >= actions.size) {
+            deviceRepository.stop()
+            return
+        }
+
+        val previous = actions.getOrNull(currentIndex - 1)
+        val current = actions[currentIndex]
+
+        val speed = (current.position / 100f).coerceIn(0f, 1f)
+        val clockwise = previous?.let { current.position >= it.position } ?: true
+
+        if (speed != lastSpeed || clockwise != lastClockwise) {
+            deviceRepository.sendRotate(speed, clockwise)
+            lastSpeed = speed
+            lastClockwise = clockwise
+        }
+    }
+
+    fun reset() {
+        currentIndex = 0
+        lastSpeed = -1f
+        lastClockwise = true
+    }
+}
+```
+
+MVP 可以使用线性指针。后续如果 seek 很频繁，可以改成二分查找。
+
+---
+
+## 9. SMB 视频播放设计
+
+### 9.1 SMB 浏览
+
+`SmbRepositoryImpl` 负责：
+
+- 连接 SMB 共享。
+- 列出目录内容。
+- 区分文件和文件夹。
+- 返回完整 SMB 路径。
+- 检查脚本文件是否存在。
+
+### 9.2 ExoPlayer 数据源
+
+ExoPlayer 默认不能直接播放 SMB，所以需要自定义 `DataSource`。
+
+关键点：
+
+- `open(dataSpec)` 根据 URI 打开 SMB 文件。
+- `dataSpec.position` 用于处理 seek。
+- `read()` 从 SMB 输入流读取数据。
+- `close()` 必须释放输入流。
+- 大文件 seek 不能只依赖普通 `InputStream.skip()`，后续应优化为可靠跳转。
+
+MVP 可以先让常规播放跑通，再优化 seek 和缓冲。
+
+---
+
+## 10. 脚本文件设计
+
+### 10.1 文件匹配规则
+
+假设视频路径是：
+
+```text
+smb://192.168.1.10/videos/movie.mp4
+```
+
+候选脚本路径：
+
+```text
+smb://192.168.1.10/videos/movie.funscript
+smb://192.168.1.10/videos/movie.csv
+smb://192.168.1.10/videos/movie.vorze.csv
+```
+
+### 10.2 FunScript 格式
+
+```json
+{
+  "version": "1.0",
+  "actions": [
+    { "at": 1000, "pos": 20 },
+    { "at": 1500, "pos": 80 }
+  ]
+}
+```
+
+### 10.3 CSV 格式
+
+MVP 假设 CSV 每行两个字段：
+
+```text
+1000,20
+1500,80
+```
+
+后续应支持：
+
+- 表头行。
+- 空行。
+- 非法数据提示。
+- 不同 CSV 方言。
+
+---
+
+## 11. Intiface / Buttplug 设计
+
+MVP 使用 WebSocket 连接 Intiface Central。
+
+### 11.1 为什么不直接在 App 里做 BLE
+
+| 方案 | 优点 | 缺点 |
+|------|------|------|
+| App 直接 BLE | 单 App 体验更好 | 设备协议复杂，兼容风险高 |
+| 嵌入 buttplug-rs FFI | 功能完整 | Android FFI、体积、维护成本高 |
+| Intiface WebSocket | 开发快，稳定性高 | 用户需要同时运行 Intiface |
+
+MVP 选择 Intiface WebSocket，是为了最快验证设备控制链路。
+
+### 11.2 连接信息
+
+常见本机地址：
+
+```text
+ws://127.0.0.1:12345
+```
+
+如果 Intiface 跑在电脑上，手机需要访问电脑局域网 IP，例如：
+
+```text
+ws://192.168.1.20:12345
+```
+
+具体端口以 Intiface Central 设置为准。
+
+### 11.3 设备命令
+
+U.F.O. TW 有两个旋转器，发送命令时应同时控制两个 index：
+
+```kotlin
+sendRotate(speed = 0.6f, clockwise = true)
+```
+
+---
+
+## 12. Android 权限
+
+```xml
+<uses-permission android:name="android.permission.INTERNET" />
+<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+
+<uses-permission android:name="android.permission.BLUETOOTH" />
+<uses-permission android:name="android.permission.BLUETOOTH_ADMIN" />
+<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+
+<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+
+<uses-feature
+    android:name="android.hardware.bluetooth_le"
+    android:required="false" />
+```
+
+如果 App 本身不直接扫描 BLE，而是只连接 Intiface WebSocket，BLE 权限可能不是 MVP 必需。保留它们是为了后续扩展。
+
+---
+
+## 13. Gradle 依赖草案
+
+具体版本应在创建项目时确认。下面是技术方向，不是最终锁定版本。
+
+```kotlin
+dependencies {
+    implementation("androidx.core:core-ktx")
+    implementation("androidx.lifecycle:lifecycle-runtime-ktx")
+    implementation("androidx.activity:activity-compose")
+    implementation(platform("androidx.compose:compose-bom"))
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+
+    implementation("androidx.media3:media3-exoplayer")
+    implementation("androidx.media3:media3-ui")
+
+    implementation("eu.agno3.jcifs:jcifs-ng")
+    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android")
+
+    implementation("org.java-websocket:Java-WebSocket")
+
+    implementation("com.google.dagger:hilt-android")
+    kapt("com.google.dagger:hilt-compiler")
+}
+```
+
+---
+
+## 14. 开发里程碑
+
+### Milestone 1：Android 基础项目
+
+目标：
+
+- 创建 Android Studio 项目。
+- 使用 Kotlin + Compose。
+- 真机运行成功。
+- 建立基本页面导航。
+
+预计时间：2-4 天。
+
+### Milestone 2：SMB 连接和浏览
+
+目标：
+
+- 输入 SMB 配置。
+- 测试连接。
+- 浏览目录。
+- 显示视频文件。
+
+预计时间：4-7 天。
+
+### Milestone 3：SMB 视频播放
+
+目标：
+
+- 接入 ExoPlayer。
+- 实现 SMB DataSource。
+- 播放 SMB 视频。
+- 支持基础 seek。
+
+预计时间：5-10 天。
+
+### Milestone 4：脚本匹配和解析
+
+目标：
+
+- 自动查找同名脚本。
+- 解析 FunScript。
+- 解析 CSV。
+- 显示脚本加载状态。
+
+预计时间：2-4 天。
+
+### Milestone 5：Intiface 连接和设备控制
+
+目标：
+
+- 连接 Intiface WebSocket。
+- 扫描设备。
+- 选择 U.F.O. TW。
+- 发送旋转命令。
+
+预计时间：5-10 天。
+
+### Milestone 6：播放同步
+
+目标：
+
+- 每 50ms 获取播放位置。
+- 同步脚本动作。
+- 控制旋转速度和方向。
+- pause、stop、seek 时正确停止或重置。
+
+预计时间：3-7 天。
+
+### Milestone 7：端到端测试
+
+目标：
+
+- 使用真实 SMB 视频。
+- 使用真实脚本。
+- 使用真实 U.F.O. TW。
+- 调整同步延迟。
+- 修复崩溃和连接问题。
+
+预计时间：5-10 天。
+
+MVP 总预计时间：4-7 周。
+
+较完整版本预计时间：8-12 周。
+
+---
+
+## 15. 主要风险
+
+| 风险 | 说明 | 缓解方式 |
+|------|------|----------|
+| SMB 认证失败 | Windows/NAS 的账户和 NTLM 设置可能不同 | 提供清晰配置说明，优先支持 NTLMv2 |
+| SMB seek 不稳定 | 大文件跳转可能慢或失败 | 先实现播放，再优化 seek |
+| 局域网带宽不足 | 高码率视频可能卡顿 | 显示缓冲状态，建议降低码率 |
+| Intiface 连接不通 | 手机和电脑网络、防火墙、端口设置可能出问题 | 提供连接测试页面 |
+| BLE 延迟 | 设备响应可能比视频晚 | 提供同步偏移设置 |
+| 设备断连 | BLE 设备容易断线 | 增加重连和停止保护 |
+| 初学 Android | 项目涉及网络、视频、异步、硬件 | 按里程碑逐步做，不一次性实现全部功能 |
+
+---
+
+## 16. MVP 不做的事情
+
+为了控制开发难度，MVP 暂时不做：
+
+- 不做本地视频库管理。
+- 不做复杂字幕系统。
+- 不做在线播放网站支持。
+- 不做 Google Play 上架。
+- 不直接实现 BLE 协议。
+- 不做多设备高级编排。
+- 不做完整脚本编辑器。
+
+---
+
+## 17. 推荐开发顺序
+
+最稳妥的顺序：
+
+1. 先让普通 Compose App 在真机上跑起来。
+2. 再做 SMB 浏览。
+3. 再做 SMB 视频播放。
+4. 再做脚本匹配和解析。
+5. 单独测试 Intiface WebSocket。
+6. 单独测试 U.F.O. TW 旋转命令。
+7. 最后把播放器时间和设备控制接起来。
+
+这个顺序可以尽早暴露最大风险：SMB 播放和设备控制。
+
+---
+
+## 18. 成功标准
+
+MVP 成功标准：
+
+- App 能连接 SMB 共享。
+- App 能浏览目录并选择视频。
+- App 能播放 SMB 视频。
+- App 能找到并加载同名脚本。
+- App 能连接 Intiface。
+- App 能控制 U.F.O. TW 旋转。
+- 播放视频时，设备动作能跟随脚本变化。
+- 暂停、停止、seek 后不会持续发送错误命令。
+
+当这些全部完成后，SyncPlayer 的核心价值就已经成立。
