@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -63,6 +64,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import com.example.syncplayer.data.device.IntifaceDeviceRepository
 import com.example.syncplayer.data.device.PreviewDeviceRepository
 import com.example.syncplayer.data.script.CsvScriptParser
 import com.example.syncplayer.data.script.NamedDocument
@@ -73,6 +75,7 @@ import com.example.syncplayer.domain.sync.SyncEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -129,29 +132,247 @@ fun BrowserScreen(
 }
 
 @Composable
-fun DeviceScreen() {
+fun DeviceScreen(
+    modifier: Modifier = Modifier,
+    repository: com.example.syncplayer.domain.repository.DeviceRepository = PreviewDeviceRepository()
+) {
+    val scope = rememberCoroutineScope()
+    var serverUrl by remember { mutableStateOf("ws://192.168.1.100:12345") }
+    var connectionStatus by remember { mutableStateOf("Not connected") }
+    var devices by remember { mutableStateOf(listOf<com.example.syncplayer.domain.model.DeviceInfo>()) }
+    var selectedDevice by remember { mutableStateOf<com.example.syncplayer.domain.model.DeviceInfo?>(null) }
+    var isScanning by remember { mutableStateOf(false) }
+    var isConnecting by remember { mutableStateOf(false) }
+    var selectedMode by remember { mutableStateOf(0) }
+    var lastError by remember { mutableStateOf<String?>(null) }
+
+    val intifaceRepo = repository as? IntifaceDeviceRepository
+
+    // Observe repository state if it's IntifaceDeviceRepository
+    if (intifaceRepo != null) {
+        LaunchedEffect(Unit) {
+            intifaceRepo.connectionState.collect { state ->
+                connectionStatus = when (state) {
+                    IntifaceDeviceRepository.ConnectionState.Connected -> "Connected"
+                    IntifaceDeviceRepository.ConnectionState.Connecting -> "Connecting..."
+                    IntifaceDeviceRepository.ConnectionState.Error -> "Connection error"
+                    IntifaceDeviceRepository.ConnectionState.Disconnected -> "Not connected"
+                }
+            }
+        }
+        LaunchedEffect(Unit) {
+            intifaceRepo.isScanning.collect { scanning ->
+                isScanning = scanning
+            }
+        }
+        LaunchedEffect(Unit) {
+            intifaceRepo.startScanning().collect { list ->
+                devices = list
+            }
+        }
+        LaunchedEffect(Unit) {
+            intifaceRepo.lastError.collect { error ->
+                lastError = error
+            }
+        }
+    }
+
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
-            .padding(16.dp),
+            .padding(16.dp)
+            .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        OutlinedTextField(
-            value = "ws://127.0.0.1:12345",
-            onValueChange = {},
-            label = { Text("Server URL") },
-            modifier = Modifier.fillMaxWidth()
-        )
-        PlaceholderRow("Status", "Intiface connection is not yet implemented.")
+        // Connection mode selector
+        val modes = listOf("External Intiface", "Embedded (coming soon)")
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            modes.forEachIndexed { index, label ->
+                val isSelected = selectedMode == index
+                Button(
+                    onClick = { selectedMode = index },
+                    modifier = Modifier.weight(1f),
+                    enabled = index == 0 // Only external is implemented
+                ) {
+                    Text(label, maxLines = 1)
+                }
+            }
+        }
+
+        if (selectedMode == 0) {
+            // External Intiface mode
+            OutlinedTextField(
+                value = serverUrl,
+                onValueChange = { serverUrl = it },
+                label = { Text("Intiface Central URL") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+
+            Text(
+                "Default: ws://YOUR_PC_IP:12345\nFind IP in Intiface Central → Settings",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            isConnecting = true
+                            lastError = null
+                            repository.connectToServer(serverUrl)
+                                .onSuccess {
+                                    connectionStatus = "Connected"
+                                    lastError = null
+                                }
+                                .onFailure {
+                                    connectionStatus = "Error: ${it.message}"
+                                    lastError = it.message
+                                }
+                            isConnecting = false
+                        }
+                    },
+                    enabled = !isConnecting && connectionStatus != "Connected"
+                ) {
+                    Text(if (isConnecting) "Connecting..." else "Connect")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        scope.launch {
+                            intifaceRepo?.disconnect()
+                            connectionStatus = "Disconnected"
+                            selectedDevice = null
+                            lastError = null
+                        }
+                    },
+                    enabled = connectionStatus == "Connected"
+                ) {
+                    Text("Disconnect")
+                }
+            }
+
+            // Network diagnostics
+            var diagResult by remember { mutableStateOf<String?>(null) }
+            var isDiagnosing by remember { mutableStateOf(false) }
+
+            OutlinedButton(
+                onClick = {
+                    scope.launch {
+                        isDiagnosing = true
+                        diagResult = null
+                        diagResult = runNetworkDiagnostics(serverUrl)
+                        isDiagnosing = false
+                    }
+                },
+                enabled = !isDiagnosing,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(if (isDiagnosing) "Testing..." else "Test Network Reachability")
+            }
+
+            if (diagResult != null) {
+                Text(
+                    text = diagResult!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (diagResult!!.startsWith("OK")) MaterialTheme.colorScheme.primary
+                    else MaterialTheme.colorScheme.error
+                )
+            }
+
+            // Show error details if any
+            if (lastError != null) {
+                Text(
+                    text = "Error: $lastError",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Status: $connectionStatus", fontWeight = FontWeight.Medium)
+                Button(
+                    onClick = {
+                        scope.launch {
+                            repository.startScanning()
+                        }
+                    },
+                    enabled = connectionStatus == "Connected" && !isScanning
+                ) {
+                    Text(if (isScanning) "Scanning..." else "Scan")
+                }
+            }
+
+            HorizontalDivider()
+
+            Text("Devices", fontWeight = FontWeight.SemiBold)
+
+            if (devices.isEmpty()) {
+                Text("No devices found. Tap Scan to discover.", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            } else {
+                devices.forEach { device ->
+                    val isSelected = selectedDevice?.index == device.index
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(
+                                if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                else Color.Transparent,
+                                shape = MaterialTheme.shapes.small
+                            )
+                            .clickable {
+                                selectedDevice = device
+                                scope.launch {
+                                    repository.connectDevice(device.index)
+                                }
+                            }
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = device.displayName,
+                            modifier = Modifier.weight(1f),
+                            color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                            else MaterialTheme.colorScheme.onSurface
+                        )
+                        if (isSelected) {
+                            Text(
+                                "Selected",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            // Embedded mode placeholder
+            Text(
+                "Embedded Intiface mode is not yet implemented.\n\n" +
+                "This will allow direct BLE connection to U.F.O. TW without running Intiface Central separately.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
     }
 }
 
 @Composable
-fun PlayerScreen() {
+fun PlayerScreen(
+    modifier: Modifier = Modifier,
+    deviceRepository: com.example.syncplayer.domain.repository.DeviceRepository = PreviewDeviceRepository()
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val csvParser = remember { CsvScriptParser() }
-    val deviceRepository = remember { PreviewDeviceRepository() }
 
     var videoUri by remember { mutableStateOf<Uri?>(null) }
     var mediaName by remember { mutableStateOf<String?>(null) }
@@ -273,7 +494,7 @@ fun PlayerScreen() {
     }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
             .padding(16.dp),
@@ -335,9 +556,9 @@ fun PlayerScreen() {
 }
 
 @Composable
-fun SettingsScreen() {
+fun SettingsScreen(modifier: Modifier = Modifier) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxSize()
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -545,7 +766,7 @@ private fun ScriptTimelinePreview(
 
     val graphEndMs = maxOf(durationMs, actions.lastOrNull()?.atMs ?: 0L, 1L)
     val windowStartMs = currentPositionMs.coerceAtLeast(0L)
-    val windowEndMs = (windowStartMs + 60_000L).coerceAtMost(graphEndMs).coerceAtLeast(windowStartMs + 1L)
+    val windowEndMs = (windowStartMs + 60_000L).coerceAtLeast(windowStartMs + 1L)
     val visibleActions = actions.filter { it.atMs in windowStartMs..windowEndMs }
     val primary = MaterialTheme.colorScheme.primary
     val secondary = MaterialTheme.colorScheme.secondary
@@ -994,6 +1215,74 @@ private fun saveScriptFolders(context: Context, folders: List<String>) {
 private fun String.toFolderLabel(): String {
     val decoded = Uri.decode(this)
     return decoded.substringAfterLast('/').substringAfterLast(':').ifBlank { decoded }
+}
+
+private suspend fun runNetworkDiagnostics(serverUrl: String): String = withContext(Dispatchers.IO) {
+    val results = mutableListOf<String>()
+
+    // 1. Parse the URL
+    val host: String
+    val port: Int
+    try {
+        val uri = java.net.URI(serverUrl)
+        host = uri.host ?: return@withContext "FAIL: Cannot parse host from URL"
+        port = if (uri.port != -1) uri.port else 12345
+    } catch (e: Exception) {
+        return@withContext "FAIL: Invalid URL format: ${e.message}"
+    }
+
+    // 2. Test public internet access (proves App has network permission)
+    try {
+        java.net.URL("https://httpbin.org/get")
+            .openConnection()
+            .apply { connectTimeout = 5000; readTimeout = 5000 }
+            .getInputStream()
+            .use { it.readBytes() }
+        results.add("Internet: OK (App has network permission)")
+    } catch (e: Exception) {
+        results.add("Internet: FAIL (${e.javaClass.simpleName}: ${e.message})")
+        results.add("-> If this fails, the App may be blocked by system firewall or data saver")
+    }
+
+    // 3. Test TCP socket to Intiface host:port
+    try {
+        java.net.Socket().use { socket ->
+            socket.connect(java.net.InetSocketAddress(host, port), 5000)
+            results.add("TCP to $host:$port: OK (host is reachable, port is open)")
+        }
+    } catch (e: java.net.UnknownHostException) {
+        results.add("TCP to $host:$port: FAIL (Unknown host: $host)")
+        results.add("-> Check that the IP address is correct")
+    } catch (e: java.net.SocketTimeoutException) {
+        results.add("TCP to $host:$port: FAIL (Timeout - host reachable but port $port closed/firewalled)")
+        results.add("-> 1. Is Intiface Central running and Server started?")
+        results.add("-> 2. Is Windows Firewall blocking port $port?")
+        results.add("-> 3. Are phone and PC on the same WiFi?")
+    } catch (e: Exception) {
+        results.add("TCP to $host:$port: FAIL (${e.javaClass.simpleName}: ${e.message})")
+    }
+
+    // 4. Test WebSocket handshake
+    try {
+        val wsUri = java.net.URI("ws://$host:$port")
+        val client = object : org.java_websocket.client.WebSocketClient(wsUri) {
+            override fun onOpen(handshake: org.java_websocket.handshake.ServerHandshake?) {}
+            override fun onMessage(message: String?) {}
+            override fun onClose(code: Int, reason: String?, remote: Boolean) {}
+            override fun onError(ex: Exception?) {}
+        }
+        val connected = client.connectBlocking(3, java.util.concurrent.TimeUnit.SECONDS)
+        if (connected) {
+            results.add("WebSocket handshake: OK (Intiface is responding)")
+            client.close()
+        } else {
+            results.add("WebSocket handshake: FAIL (Could not complete handshake)")
+        }
+    } catch (e: Exception) {
+        results.add("WebSocket handshake: FAIL (${e.javaClass.simpleName}: ${e.message})")
+    }
+
+    results.joinToString("\n")
 }
 
 private const val PLAYER_PREFS_NAME = "player_prefs"

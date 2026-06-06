@@ -3,6 +3,8 @@
 package com.example.syncplayer.ui
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -14,32 +16,40 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusManager
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
-import androidx.navigation.compose.NavHost
-import androidx.navigation.compose.composable
-import androidx.navigation.compose.currentBackStackEntryAsState
-import androidx.navigation.compose.rememberNavController
-import com.example.syncplayer.ui.screen.BrowserScreen
+import androidx.compose.ui.zIndex
+import com.example.syncplayer.data.device.IntifaceDeviceRepository
 import com.example.syncplayer.ui.screen.DeviceScreen
 import com.example.syncplayer.ui.screen.PlayerScreen
 import com.example.syncplayer.ui.screen.SettingsScreen
-import com.example.syncplayer.ui.screen.SmbConfigScreen
 import com.example.syncplayer.ui.theme.SyncPlayerTheme
 
 @Composable
 fun SyncPlayerApp() {
+    val deviceRepository = remember { IntifaceDeviceRepository() }
+
     SyncPlayerTheme {
-        val navController = rememberNavController()
-        val currentBackStackEntry by navController.currentBackStackEntryAsState()
-        val currentRoute = currentBackStackEntry?.destination?.route
-            ?: SyncPlayerRoute.Player.route
+        var currentRoute by remember { mutableStateOf(SyncPlayerRoute.Player.route) }
+        val focusManager = LocalFocusManager.current
+
+        LaunchedEffect(currentRoute) {
+            focusManager.clearFocus()
+        }
 
         Scaffold(
             topBar = {
@@ -50,46 +60,59 @@ fun SyncPlayerApp() {
             bottomBar = {
                 BottomNavBar(
                     currentRoute = currentRoute,
-                    onNavigate = { route ->
-                        navController.navigate(route) {
-                            popUpTo(navController.graph.startDestinationId) {
-                                saveState = true
-                            }
-                            launchSingleTop = true
-                            restoreState = true
-                        }
-                    }
+                    onNavigate = { route -> currentRoute = route }
                 )
             }
         ) { padding ->
-            NavHost(
-                navController = navController,
-                startDestination = SyncPlayerRoute.Player.route,
-                modifier = Modifier.padding(padding)
+            Box(
+                modifier = Modifier
+                    .padding(padding)
+                    .fillMaxSize()
             ) {
-                composable(SyncPlayerRoute.Player.route) {
-                    PlayerScreen()
-                }
-                composable(SyncPlayerRoute.Device.route) {
-                    DeviceScreen()
-                }
-                composable(SyncPlayerRoute.Settings.route) {
-                    SettingsScreen()
-                }
-                composable(SyncPlayerRoute.SmbConfig.route) {
-                    SmbConfigScreen(
-                        onBrowse = { navController.navigate(SyncPlayerRoute.Browser.route) },
-                        onDevice = { navController.navigate(SyncPlayerRoute.Device.route) },
-                        onSettings = { navController.navigate(SyncPlayerRoute.Settings.route) }
-                    )
-                }
-                composable(SyncPlayerRoute.Browser.route) {
-                    BrowserScreen(
-                        onPlay = { navController.navigate(SyncPlayerRoute.Player.route) },
-                        onDevice = { navController.navigate(SyncPlayerRoute.Device.route) },
-                        onBack = { navController.popBackStack() }
-                    )
-                }
+                val isPlayer = currentRoute == SyncPlayerRoute.Player.route
+                val isDevice = currentRoute == SyncPlayerRoute.Device.route
+                val isSettings = currentRoute == SyncPlayerRoute.Settings.route
+
+                // 播放页面 — 始终存在，切换时不销毁
+                PlayerScreen(
+                    deviceRepository = deviceRepository,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (isPlayer) 1f else 0f)
+                        .zIndex(if (isPlayer) 1f else 0f)
+                        .then(
+                            if (!isPlayer) {
+                                Modifier.pointerInput(Unit) { detectTapGestures { } }
+                            } else Modifier
+                        )
+                )
+
+                // 连接页面 — 始终存在
+                DeviceScreen(
+                    repository = deviceRepository,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (isDevice) 1f else 0f)
+                        .zIndex(if (isDevice) 1f else 0f)
+                        .then(
+                            if (!isDevice) {
+                                Modifier.pointerInput(Unit) { detectTapGestures { } }
+                            } else Modifier
+                        )
+                )
+
+                // 设置页面 — 始终存在
+                SettingsScreen(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .alpha(if (isSettings) 1f else 0f)
+                        .zIndex(if (isSettings) 1f else 0f)
+                        .then(
+                            if (!isSettings) {
+                                Modifier.pointerInput(Unit) { detectTapGestures { } }
+                            } else Modifier
+                        )
+                )
             }
         }
     }
@@ -99,8 +122,6 @@ private fun getTitleForRoute(route: String): String = when (route) {
     SyncPlayerRoute.Player.route -> "播放"
     SyncPlayerRoute.Device.route -> "连接"
     SyncPlayerRoute.Settings.route -> "设置"
-    SyncPlayerRoute.SmbConfig.route -> "SMB 连接"
-    SyncPlayerRoute.Browser.route -> "SMB 浏览"
     else -> "SyncPlayer"
 }
 
@@ -201,8 +222,6 @@ private fun SettingsIcon(selected: Boolean) {
 }
 
 private sealed class SyncPlayerRoute(val route: String) {
-    data object SmbConfig : SyncPlayerRoute("smb-config")
-    data object Browser : SyncPlayerRoute("browser")
     data object Device : SyncPlayerRoute("device")
     data object Player : SyncPlayerRoute("player")
     data object Settings : SyncPlayerRoute("settings")

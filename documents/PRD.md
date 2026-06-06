@@ -24,16 +24,26 @@ The near-term product goal is to make the playback + CSV sync experience underst
   - `.mp4`
 - CSV script loading.
 - Automatic CSV matching from configured script folders.
-- U.F.O. TW script preview.
-- Script timeline preview.
+- Direction indicator (circular arrow + CW/CCW label).
+- Strength bar indicator.
+- Script timeline preview (1-minute lookahead + long-press full-file popup).
 - Folder management submenu.
 - Parser support for U.F.O. CSV format.
+- Bottom navigation bar with three tabs: Play, Connect, Settings.
+- Background playback: switching tabs or hiding the app does not stop playback.
+- **Intiface connection (external mode via WebSocket):**
+  - Connect to Intiface Central running on PC or another device.
+  - Scan for Buttplug-compatible devices.
+  - Device list with selection.
+  - Send `RotateCmd` to control U.F.O. TW rotation speed and direction.
+  - Auto-ping to keep connection alive (respects `ServerInfo.MaxPingTime`).
+  - Connection state monitoring (Connected / Connecting / Disconnected / Error).
+  - Network diagnostics tool for troubleshooting connectivity.
 
 ### Out of Scope For Current MVP
 
 - SMB browsing and playback.
-- Real Intiface / Buttplug WebSocket control.
-- Real U.F.O. TW hardware commands.
+- Embedded Intiface mode (direct BLE connection without Intiface Central).
 - Full settings persistence beyond script folders.
 - Script editing.
 - Multi-device orchestration.
@@ -41,9 +51,9 @@ The near-term product goal is to make the playback + CSV sync experience underst
 
 ## 4. Core User Flow
 
-1. User opens the Player screen.
+1. User opens the app (lands on Player tab).
 2. User taps `Folders`.
-3. User enters the folder submenu.
+3. User enters the folder-management submenu.
 4. User taps `Add` in the top-right corner.
 5. User selects one or more folders that contain CSV scripts.
 6. User returns to the Player screen.
@@ -52,7 +62,7 @@ The near-term product goal is to make the playback + CSV sync experience underst
 9. App automatically searches configured script folders.
 10. App loads a matching CSV if found.
 11. App plays the media.
-12. App previews U.F.O. behavior and script activity in sync with playback.
+12. App previews direction, strength, and script activity in sync with playback.
 
 Manual CSV picking remains available as a fallback.
 
@@ -135,9 +145,10 @@ Show only:
   - `Folders`
 - Media filename.
 - CSV filename or CSV status.
-- U.F.O. preview.
-- Script preview timeline.
-- U.F.O. preview and script preview timeline should share one horizontal row.
+- Combined preview row containing:
+  - Direction indicator (circular arrow + CW/CCW text).
+  - Strength bar.
+  - Script timeline preview.
 
 Avoid showing:
 
@@ -145,7 +156,7 @@ Avoid showing:
 - Matching-rule copy on the main screen.
 - Auto-match debug messages unless there is an error.
 - Separate sync speed and direction text.
-- Redundant titles above U.F.O. preview and script preview.
+- Redundant titles above the combined preview row.
 
 ## 8. Folder Submenu Requirements
 
@@ -161,22 +172,21 @@ When clicked:
 - Removing a folder updates persisted folder settings immediately.
 - Adding a folder uses Android folder picker and persists read permission.
 
-## 9. U.F.O. Preview Requirements
+## 9. Direction Indicator Requirements
 
-The U.F.O. preview should show how the current script command would affect the device.
+The direction indicator shows the current rotation direction from the script.
 
 Current design:
 
-- One rotator preview.
-- Rotator preview should be visually smaller than the script preview timeline.
-- Rotation speed reflects CSV value / strength.
-- Rotation direction reflects CSV direction column.
-- Rotation direction should be shown with arrows on the rotator dial.
-- Strength and direction indicators should be visually separate:
-  - Direction uses the rotator dial arrow.
-  - Strength uses a separate bar indicator next to the dial.
-- The rotator dial itself should not encode strength.
-- Direction dial, strength bar, and script timeline should form one fixed combined preview row.
+- Circular outer ring (thin, low-opacity outline).
+- Arc arrow inside the ring (thick, primary color).
+  - Arc covers ~220° with a clear 140° gap so direction is obvious.
+  - Solid arrow head at the arc end.
+- Center dot decoration.
+- Text label below: `CW` or `CCW`.
+- Direction and strength indicators are visually separate:
+  - Direction uses the circular arrow.
+  - Strength uses a separate bar indicator next to it.
 - The combined preview row should keep stable positions whether or not a CSV is loaded.
 - If CSV direction is unavailable, fallback direction may be inferred from position changes.
 - Visual should be intuitive and consistent with the app theme.
@@ -190,8 +200,10 @@ Requirements:
 - One timeline lane.
 - Timeline displays a one-minute lookahead window from the current playback position.
 - Red playhead is aligned to the left edge of that lookahead window.
-- Long-pressing the script preview timeline toggles full-file preview.
-- In full-file preview, the red playhead moves within the entire script/media timeline.
+- Long-pressing the script preview timeline shows a popup overlay with the full-file preview.
+  - Popup appears while the finger is held down.
+  - Popup disappears on release.
+  - In the popup, the red playhead moves within the entire script/media timeline.
 - Vertical marks represent script actions.
 - Mark height indicates approximate strength.
 - Mark color indicates approximate strength.
@@ -199,7 +211,41 @@ Requirements:
 - Do not use unrelated bright custom colors.
 - Timeline should be visually similar to a media editor/event strip.
 
-## 11. Data Model Requirements
+## 11. Bottom Navigation Requirements
+
+The app uses a bottom navigation bar with three tabs.
+
+Tabs:
+
+| Tab | Label | Icon | Content |
+|-----|-------|------|---------|
+| 1 | 播放 | Play triangle (Canvas) | Player screen with media, controls, and preview |
+| 2 | 连接 | Two dots with line (Canvas) | Intiface connection placeholder (empty shell) |
+| 3 | 设置 | Gear (Canvas) | Settings placeholder (empty shell) |
+
+Behavior:
+
+- Tapping a tab switches the visible page.
+- The currently selected tab is highlighted with the primary theme color.
+- Unselected tabs use the on-surface-variant color.
+- All three pages remain alive in the composition (page stacking) so that playback is not interrupted when switching tabs.
+
+## 12. Background Playback Requirements
+
+Playback must not stop when:
+
+- The user switches from the Play tab to the Connect or Settings tab.
+- The user presses the Home button and hides the app.
+- The user opens another app (the app is no longer in the foreground).
+
+Implementation approach:
+
+- All three main pages (Play, Connect, Settings) remain in the Compose tree at all times.
+- Visibility is controlled by `alpha` and `zIndex`, not by adding/removing composables.
+- The ExoPlayer instance is never released except when the app process is killed.
+- The sync engine coroutine continues polling playback position across tab switches.
+
+## 13. Data Model Requirements
 
 `ScriptAction` must represent:
 
@@ -213,7 +259,7 @@ Direction semantics:
 - `clockwise = false`: counterclockwise.
 - `clockwise = null`: direction not provided by script.
 
-## 12. Sync Behavior Requirements
+## 14. Sync Behavior Requirements
 
 `SyncEngine` converts playback time into device command state.
 
@@ -228,7 +274,7 @@ Rules:
 - On pause or stop, stop preview/device output.
 - On seek backwards, reset sync pointer.
 
-## 13. Verification Requirements
+## 15. Verification Requirements
 
 Every implementation change should pass:
 
@@ -246,14 +292,30 @@ Existing tests should cover:
 - Auto matching exact same-name CSV.
 - Auto matching optional `UFO` suffix CSV.
 
-## 14. Future Product Scope
+## 16. Intiface Connection Implementation Notes
 
-After the local playback + preview flow is stable:
+### Protocol Details
 
-1. Implement real Intiface / Buttplug WebSocket connection.
-2. Send real U.F.O. TW rotation commands.
-3. Add sync offset settings.
-4. Add SMB browsing.
-5. Add SMB media playback.
-6. Add SMB script auto matching using the same filename rules.
-7. Add robust error and connection state handling.
+- Uses Buttplug protocol v2 (MessageVersion = 2) for maximum compatibility.
+- JSON message format: `[{"TypeName":{"Id":N,...}}]` (type as object key, not `Type` field).
+- All `Id` fields use PascalCase `Id` (not lowercase `id`).
+- Handshake sequence: `RequestServerInfo` → `ServerInfo` → `RequestDeviceList`.
+- Ping interval derived from `ServerInfo.MaxPingTime` (typically `MaxPingTime / 3`, minimum 200ms).
+- WebSocket library auto-ping disabled (`connectionLostTimeout = 0`) to avoid conflict with Buttplug Ping.
+
+### Known Issues
+
+- Android 9+ requires `android:usesCleartextTraffic="true"` for `ws://` (non-TLS) connections.
+- Android emulator uses `10.0.2.2` to reach host machine (not host's LAN IP).
+- Intiface Central must bind to `0.0.0.0` (not `127.0.0.1`) to accept external connections.
+
+## 17. Future Product Scope
+
+1. Add sync offset settings.
+2. Add SMB browsing.
+3. Add SMB media playback.
+4. Add SMB script auto matching using the same filename rules.
+5. Implement embedded Intiface mode (direct BLE, no Intiface Central required).
+6. Add robust error and connection state handling.
+7. Add battery level display for connected devices.
+8. Add device renaming / favorites.

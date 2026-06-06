@@ -39,6 +39,7 @@ class SyncEngine(
             ?: true
 
         if (speed != lastSpeed || clockwise != lastClockwise) {
+            android.util.Log.d("SyncEngine", "Sending rotate: speed=$speed, clockwise=$clockwise, positionMs=$positionMs, actionAtMs=${current.atMs}")
             deviceRepository.sendRotate(speed, clockwise)
             lastSpeed = speed
             lastClockwise = clockwise
