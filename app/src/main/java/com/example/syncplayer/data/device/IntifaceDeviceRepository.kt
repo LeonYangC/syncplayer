@@ -7,11 +7,14 @@ import com.example.syncplayer.data.device.buttplug.DeviceAdded
 import com.example.syncplayer.data.device.buttplug.DeviceList
 import com.example.syncplayer.data.device.buttplug.DeviceRemoved
 import com.example.syncplayer.data.device.buttplug.ErrorMsg
+import com.example.syncplayer.data.device.buttplug.Ok
 import com.example.syncplayer.data.device.buttplug.Ping
 import com.example.syncplayer.data.device.buttplug.RequestDeviceList
 import com.example.syncplayer.data.device.buttplug.RequestServerInfo
 import com.example.syncplayer.data.device.buttplug.RotateCmd
 import com.example.syncplayer.data.device.buttplug.Rotation
+import com.example.syncplayer.data.device.buttplug.Scalar
+import com.example.syncplayer.data.device.buttplug.ScalarCmd
 import com.example.syncplayer.data.device.buttplug.ScanningFinished
 import com.example.syncplayer.data.device.buttplug.ServerInfo
 import com.example.syncplayer.data.device.buttplug.StartScanning
@@ -59,6 +62,33 @@ class IntifaceDeviceRepository : DeviceRepository {
     private val _connectionState = MutableStateFlow(ConnectionState.Disconnected)
     private val _lastError = MutableStateFlow<String?>(null)
     private var maxPingTimeMs: Int = 1000
+
+    private data class DeviceCommandCapabilities(
+        val name: String,
+        val rotateFeatureCount: Int,
+        val scalarRotateFeatureCount: Int
+    ) {
+        val controllableRotateFeatureCount: Int
+            get() = maxOf(rotateFeatureCount, scalarRotateFeatureCount)
+
+        val usesScalarFallback: Boolean
+            get() = rotateFeatureCount == 0 && scalarRotateFeatureCount > 0
+
+        val isUfoTwLike: Boolean
+            get() {
+                val normalized = name.uppercase()
+                return "UFO" in normalized || "U.F.O" in normalized
+            }
+    }
+
+    private data class RotateOutput(
+        val index: Int,
+        val speed: Double,
+        val clockwise: Boolean
+    )
+
+    // Device capability cache: deviceIndex -> rotate/scalar command capabilities
+    private val deviceCapabilities = ConcurrentHashMap<Int, DeviceCommandCapabilities>()
 
     val isScanning: StateFlow<Boolean> = _isScanning.asStateFlow()
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -116,14 +146,29 @@ class IntifaceDeviceRepository : DeviceRepository {
                 pingJob?.cancel()
                 pingJob = scope.launch {
                     var pingCount = 0
+                    var missedPings = 0
                     while (isActive && newClient.isOpen) {
                         delay(pingInterval)
                         if (newClient.isOpen) {
                             val pingId = msgId.getAndIncrement()
-                            newClient.sendMsg(Ping(id = pingId))
-                            pingCount++
-                            if (pingCount % 10 == 0) {
-                                Log.d(TAG, "Sent $pingCount pings")
+                            val response = newClient.sendAndAwait(
+                                msg = Ping(id = pingId),
+                                timeoutMs = (pingInterval / 2).coerceAtLeast(500)
+                            ) { it is Ok }
+                            if (response == null) {
+                                missedPings++
+                                Log.w(TAG, "Ping $pingId timeout (missed $missedPings)")
+                                if (missedPings >= 2) {
+                                    Log.e(TAG, "Connection dead after $missedPings missed pings, disconnecting")
+                                    disconnectInternal()
+                                    break
+                                }
+                            } else {
+                                missedPings = 0
+                                pingCount++
+                                if (pingCount % 10 == 0) {
+                                    Log.d(TAG, "Sent $pingCount pings")
+                                }
                             }
                         }
                     }
@@ -167,49 +212,165 @@ class IntifaceDeviceRepository : DeviceRepository {
 
     override suspend fun connectDevice(deviceIndex: Int): Result<Unit> = runCatching {
         selectedDeviceIndex = deviceIndex
+        lastStopDeviceIndex = null
         Log.d(TAG, "Selected device $deviceIndex")
         Unit
     }
 
     override suspend fun disconnectDevice(): Result<Unit> = runCatching {
+        // Best-effort stop before deselecting
+        try {
+            stop()
+        } catch (e: Exception) {
+            Log.w(TAG, "Stop before deselect failed: ${e.message}")
+        }
         selectedDeviceIndex = null
+        lastStopDeviceIndex = null
         Log.d(TAG, "Device deselected")
         Unit
     }
 
-    override suspend fun sendRotate(speed: Float, clockwise: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+    override suspend fun sendRotate(speed: Float, clockwise: Boolean, rightSpeed: Float?, rightClockwise: Boolean?): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val currentClient = client ?: throw IllegalStateException("Not connected")
             val deviceIndex = selectedDeviceIndex ?: throw IllegalStateException("No device selected")
+            val capabilities = deviceCapabilities[deviceIndex]
+                ?: DeviceCommandCapabilities(name = "Device #$deviceIndex", rotateFeatureCount = 0, scalarRotateFeatureCount = 0)
+            val featureCount = capabilities.controllableRotateFeatureCount
 
-            val s = speed.coerceIn(0f, 1f).toDouble()
-            Log.d(TAG, "sendRotate: device=$deviceIndex speed=$s clockwise=$clockwise")
-            currentClient.sendMsg(
-                RotateCmd(
-                    id = msgId.getAndIncrement(),
-                    deviceIndex = deviceIndex,
-                    rotations = listOf(
-                        Rotation(index = 0, speed = s, clockwise = clockwise),
-                        Rotation(index = 1, speed = s, clockwise = clockwise)
-                    )
+            if (featureCount == 0) {
+                throw IllegalStateException("Selected device does not support RotateCmd or ScalarCmd")
+            }
+
+            val leftS = speed.coerceIn(0f, 1f).toDouble()
+            val rightS = rightSpeed?.coerceIn(0f, 1f)?.toDouble()
+            val hasDualChannel = rightS != null && rightClockwise != null && featureCount >= 2
+
+            Log.d(TAG, "sendRotate: device=$deviceIndex leftSpeed=$leftS leftCW=$clockwise rightSpeed=$rightS rightCW=$rightClockwise rotateFeatures=${capabilities.rotateFeatureCount} scalarFeatures=${capabilities.scalarRotateFeatureCount} dual=$hasDualChannel")
+
+            val outputs = if (hasDualChannel) {
+                listOf(
+                    RotateOutput(index = 0, speed = leftS, clockwise = clockwise),
+                    RotateOutput(index = 1, speed = rightS, clockwise = rightClockwise!!)
                 )
-            )
+            } else {
+                (0 until featureCount).map { idx ->
+                    RotateOutput(index = idx, speed = leftS, clockwise = clockwise)
+                }
+            }
+
+            if (hasDualChannel && capabilities.isUfoTwLike) {
+                for (output in outputs) {
+                    sendRotateOutputs(currentClient, deviceIndex, capabilities, listOf(output))
+                    delay(30)
+                }
+            } else {
+                sendRotateOutputs(currentClient, deviceIndex, capabilities, outputs)
+            }
+            Unit
         }.onFailure {
             Log.e(TAG, "sendRotate failed: ${it.message}")
         }
     }
+
+    private suspend fun sendRotateOutputs(
+        currentClient: ButtplugWebSocketClient,
+        deviceIndex: Int,
+        capabilities: DeviceCommandCapabilities,
+        outputs: List<RotateOutput>
+    ) {
+        val msgId = msgId.getAndIncrement()
+        val commandName: String
+        val command: ButtplugMessage
+
+        if (capabilities.usesScalarFallback) {
+            commandName = "ScalarCmd"
+            command = ScalarCmd(
+                id = msgId,
+                deviceIndex = deviceIndex,
+                scalars = outputs
+                    .filter { it.index < capabilities.scalarRotateFeatureCount }
+                    .map {
+                        Scalar(
+                            index = it.index,
+                            scalar = it.speed,
+                            actuatorType = "Rotate"
+                        )
+                    }
+            )
+        } else {
+            commandName = "RotateCmd"
+            command = RotateCmd(
+                id = msgId,
+                deviceIndex = deviceIndex,
+                rotations = outputs
+                    .filter { it.index < capabilities.rotateFeatureCount }
+                    .map {
+                        Rotation(
+                            index = it.index,
+                            speed = it.speed,
+                            clockwise = it.clockwise
+                        )
+                    }
+            )
+        }
+
+        val response = currentClient.sendAndAwait(
+            msg = command,
+            timeoutMs = 1000
+        ) { it is Ok || it is ErrorMsg }
+
+        when (response) {
+            is ErrorMsg -> {
+                Log.e(TAG, "$commandName rejected: ${response.errorMessage}")
+                throw IllegalStateException("$commandName failed: ${response.errorMessage}")
+            }
+            is Ok -> {
+                Log.d(TAG, "$commandName acknowledged")
+                lastStopDeviceIndex = null
+            }
+            else -> {
+                Log.w(TAG, "$commandName response timeout or unexpected")
+                throw IllegalStateException("$commandName no response")
+            }
+        }
+    }
+
+    private var lastStopDeviceIndex: Int? = null
 
     override suspend fun stop(): Result<Unit> = withContext(Dispatchers.IO) {
         runCatching {
             val currentClient = client ?: return@runCatching Unit
             val deviceIndex = selectedDeviceIndex ?: return@runCatching Unit
 
-            currentClient.sendMsg(
-                StopDeviceCmd(
-                    id = msgId.getAndIncrement(),
+            // Deduplicate: skip if we already sent stop for this device and it's still the same
+            if (lastStopDeviceIndex == deviceIndex) {
+                return@runCatching Unit
+            }
+
+            val msgId = msgId.getAndIncrement()
+            val response = currentClient.sendAndAwait(
+                msg = StopDeviceCmd(
+                    id = msgId,
                     deviceIndex = deviceIndex
-                )
-            )
+                ),
+                timeoutMs = 1000
+            ) { it is Ok || it is ErrorMsg }
+
+            when (response) {
+                is ErrorMsg -> {
+                    Log.e(TAG, "StopDeviceCmd rejected: ${response.errorMessage}")
+                    // Still treat as success — we did our best to stop
+                }
+                is Ok -> {
+                    Log.d(TAG, "StopDeviceCmd acknowledged")
+                }
+                else -> {
+                    Log.w(TAG, "StopDeviceCmd response timeout")
+                }
+            }
+            lastStopDeviceIndex = deviceIndex
+            Unit
         }
     }
 
@@ -225,6 +386,22 @@ class IntifaceDeviceRepository : DeviceRepository {
     }
 
     private fun disconnectInternal() {
+        // Best-effort stop before closing connection
+        val deviceIndex = selectedDeviceIndex
+        if (deviceIndex != null && client?.isOpen == true) {
+            try {
+                val msgId = msgId.getAndIncrement()
+                client?.sendMsg(
+                    StopDeviceCmd(
+                        id = msgId,
+                        deviceIndex = deviceIndex
+                    )
+                )
+                Log.d(TAG, "Sent StopDeviceCmd before disconnect for device $deviceIndex")
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed to send stop before disconnect: ${e.message}")
+            }
+        }
         pingJob?.cancel()
         pingJob = null
         scanTimeoutJob?.cancel()
@@ -233,58 +410,90 @@ class IntifaceDeviceRepository : DeviceRepository {
         client = null
         connectedUrl = null
         selectedDeviceIndex = null
+        lastStopDeviceIndex = null
+        deviceCapabilities.clear()
         _devices.value = emptyList()
         _isScanning.value = false
         _connectionState.value = ConnectionState.Disconnected
     }
+
+    private fun onMessageReceivedSingle(msg: ButtplugMessage) {
+        when (msg) {
+            is DeviceAdded -> {
+                val capabilities = msg.toCommandCapabilities()
+                deviceCapabilities[msg.deviceIndex] = capabilities
+                val current = _devices.value.toMutableList()
+                current.removeAll { it.index == msg.deviceIndex }
+                current.add(
+                    DeviceInfo(
+                        index = msg.deviceIndex,
+                        name = msg.deviceName,
+                        displayName = "${msg.deviceName} (#${msg.deviceIndex})",
+                        rotateFeatureCount = capabilities.controllableRotateFeatureCount
+                    )
+                )
+                _devices.value = current.sortedBy { it.index }
+                Log.d(TAG, "Device added: ${msg.deviceName}, rotateFeatures=${capabilities.rotateFeatureCount}, scalarRotateFeatures=${capabilities.scalarRotateFeatureCount}")
+            }
+            is DeviceRemoved -> {
+                _devices.value = _devices.value.filter { it.index != msg.deviceIndex }
+                deviceCapabilities.remove(msg.deviceIndex)
+                if (selectedDeviceIndex == msg.deviceIndex) {
+                    selectedDeviceIndex = null
+                }
+                Log.d(TAG, "Device removed: #${msg.deviceIndex}")
+            }
+            is DeviceList -> {
+                _devices.value = msg.devices.map {
+                    val capabilities = it.toCommandCapabilities()
+                    deviceCapabilities[it.deviceIndex] = capabilities
+                    DeviceInfo(
+                        index = it.deviceIndex,
+                        name = it.deviceName,
+                        displayName = "${it.deviceName} (#${it.deviceIndex})",
+                        rotateFeatureCount = capabilities.controllableRotateFeatureCount
+                    )
+                }.sortedBy { it.index }
+                Log.d(TAG, "Device list updated: ${msg.devices.size} devices")
+            }
+            is ScanningFinished -> {
+                _isScanning.value = false
+                Log.d(TAG, "Scanning finished")
+            }
+            is ErrorMsg -> {
+                // Only treat as connection-level error if this is NOT a response to a pending command.
+                // Command-level errors (e.g. RotateCmd rejected) are handled by the pending callback.
+                val clientRef = client
+                if (clientRef == null || !clientRef.isPending(msg.id)) {
+                    _connectionState.value = ConnectionState.Error
+                }
+                _lastError.value = msg.errorMessage
+                Log.e(TAG, "Buttplug error: ${msg.errorMessage} (id=${msg.id}, pending=${clientRef?.isPending(msg.id) ?: false})")
+            }
+            else -> { /* ignore */ }
+        }
+    }
+
+    private fun DeviceAdded.toCommandCapabilities(): DeviceCommandCapabilities =
+        DeviceCommandCapabilities(
+            name = deviceName,
+            rotateFeatureCount = deviceMessages.rotateCmd?.featureCount ?: 0,
+            scalarRotateFeatureCount = deviceMessages.scalarCmd?.featureCount ?: 0
+        )
+
+    private fun com.example.syncplayer.data.device.buttplug.DeviceInfoMsg.toCommandCapabilities(): DeviceCommandCapabilities =
+        DeviceCommandCapabilities(
+            name = deviceName,
+            rotateFeatureCount = deviceMessages.rotateCmd?.featureCount ?: 0,
+            scalarRotateFeatureCount = deviceMessages.scalarCmd?.featureCount ?: 0
+        )
 
     private fun onMessageReceived(jsonStr: String) {
         Log.v(TAG, "Received: $jsonStr")
         try {
             val msgs = ButtplugJson.deserializeBatch(jsonStr)
             for (msg in msgs) {
-                when (msg) {
-                    is DeviceAdded -> {
-                        val current = _devices.value.toMutableList()
-                        current.removeAll { it.index == msg.deviceIndex }
-                        current.add(
-                            DeviceInfo(
-                                index = msg.deviceIndex,
-                                name = msg.deviceName,
-                                displayName = "${msg.deviceName} (#${msg.deviceIndex})"
-                            )
-                        )
-                        _devices.value = current.sortedBy { it.index }
-                        Log.d(TAG, "Device added: ${msg.deviceName}")
-                    }
-                    is DeviceRemoved -> {
-                        _devices.value = _devices.value.filter { it.index != msg.deviceIndex }
-                        if (selectedDeviceIndex == msg.deviceIndex) {
-                            selectedDeviceIndex = null
-                        }
-                        Log.d(TAG, "Device removed: #${msg.deviceIndex}")
-                    }
-                    is DeviceList -> {
-                        _devices.value = msg.devices.map {
-                            DeviceInfo(
-                                index = it.deviceIndex,
-                                name = it.deviceName,
-                                displayName = "${it.deviceName} (#${it.deviceIndex})"
-                            )
-                        }.sortedBy { it.index }
-                        Log.d(TAG, "Device list updated: ${msg.devices.size} devices")
-                    }
-                    is ScanningFinished -> {
-                        _isScanning.value = false
-                        Log.d(TAG, "Scanning finished")
-                    }
-                    is ErrorMsg -> {
-                        _connectionState.value = ConnectionState.Error
-                        _lastError.value = msg.errorMessage
-                        Log.e(TAG, "Buttplug error: ${msg.errorMessage}")
-                    }
-                    else -> { /* ignore */ }
-                }
+                onMessageReceivedSingle(msg)
             }
         } catch (ex: Exception) {
             Log.w(TAG, "Failed to parse message: $jsonStr", ex)
@@ -308,19 +517,28 @@ class IntifaceDeviceRepository : DeviceRepository {
         override fun onMessage(message: String?) {
             message ?: return
             Log.d(TAG, "WebSocket onMessage: $message")
-            onMessageReceived(message)
 
-            // Check pending awaits
             try {
                 val msgs = ButtplugJson.deserializeBatch(message)
+
+                // Step 1: Handle pending awaits first (command responses)
+                val handledIds = mutableSetOf<Int>()
                 for (msg in msgs) {
                     val predicate = pending.remove(msg.id)
                     if (predicate != null) {
                         predicate(msg)
+                        handledIds.add(msg.id)
+                    }
+                }
+
+                // Step 2: Handle global events only for non-pending messages
+                for (msg in msgs) {
+                    if (msg.id !in handledIds) {
+                        onMessageReceivedSingle(msg)
                     }
                 }
             } catch (ex: Exception) {
-                Log.e(TAG, "Failed to parse message for pending: $message", ex)
+                Log.e(TAG, "Failed to parse message: $message", ex)
             }
         }
 
@@ -343,6 +561,8 @@ class IntifaceDeviceRepository : DeviceRepository {
             send(json)
         }
 
+        fun isPending(msgId: Int): Boolean = pending.containsKey(msgId)
+
         suspend fun sendAndAwait(
             msg: ButtplugMessage,
             timeoutMs: Long,
@@ -356,11 +576,15 @@ class IntifaceDeviceRepository : DeviceRepository {
                     true
                 } else false
             }
-            sendMsg(msg)
-            while (resultRef.get() == null) {
-                delay(50)
+            try {
+                sendMsg(msg)
+                while (resultRef.get() == null) {
+                    delay(50)
+                }
+                resultRef.get()
+            } finally {
+                pending.remove(id)
             }
-            resultRef.get()
         }
     }
 }

@@ -19,17 +19,24 @@ class CsvScriptParser {
 
         val header = rows.first().takeIf { row -> row.any { it.toDoubleOrNull() == null } }
         val dataRows = if (header != null) rows.drop(1) else rows
+        val headerNames = header?.map { it.lowercase().replace(" ", "").replace("_", "") } ?: emptyList()
+
+        // Detect dual-channel (5-column) format
+        val isDualChannel = detectDualChannel(dataRows, headerNames)
+
         val timeColumn = header?.indexOfFirstName("at", "time", "timestamp", "t", "ms", "milliseconds", "seconds", "sec")
             ?.takeIf { it >= 0 } ?: 0
-        val positionColumn = header?.indexOfFirstName("pos", "position", "p", "value", "stroke", "speed")
-            ?.takeIf { it >= 0 } ?: detectPositionColumn(dataRows)
-        val directionColumn = if (positionColumn == 2 && dataRows.looksLikeUfoDirectionRows()) 1 else null
-        val timeUnit = detectTimeUnit(header, dataRows, timeColumn, positionColumn)
-        val positionScale = detectPositionScale(dataRows, positionColumn)
+        val timeUnit = detectTimeUnit(header, dataRows, timeColumn, if (isDualChannel) 2 else detectPositionColumn(dataRows))
 
-        val actions = dataRows
-            .mapIndexedNotNull { index, row ->
-                parseAction(
+        val actions = if (isDualChannel) {
+            parseDualChannel(dataRows, timeColumn, timeUnit)
+        } else {
+            val positionColumn = header?.indexOfFirstName("pos", "position", "p", "value", "stroke", "speed")
+                ?.takeIf { it >= 0 } ?: detectPositionColumn(dataRows)
+            val directionColumn = if (positionColumn == 2 && dataRows.looksLikeUfoDirectionRows()) 1 else null
+            val positionScale = detectPositionScale(dataRows, positionColumn)
+            dataRows.mapIndexedNotNull { index, row ->
+                parseSingleChannelAction(
                     lineNumber = index + 1 + if (header == null) 0 else 1,
                     row = row,
                     timeColumn = timeColumn,
@@ -39,6 +46,7 @@ class CsvScriptParser {
                     positionScale = positionScale
                 )
             }
+        }
             .sortedBy { it.atMs }
             .distinctBy { it.atMs }
             .toList()
@@ -47,11 +55,74 @@ class CsvScriptParser {
         Script(
             videoName = videoName,
             actions = actions,
-            format = ScriptFormat.CSV
+            format = if (isDualChannel) ScriptFormat.VORZE_CSV else ScriptFormat.CSV
         )
     }
 
-    private fun parseAction(
+    private fun detectDualChannel(dataRows: List<List<String>>, headerNames: List<String>): Boolean {
+        if (dataRows.isEmpty()) return false
+        val maxCols = dataRows.maxOfOrNull { it.size } ?: return false
+        if (maxCols < 5) return false
+
+        // Check header hints for dual-channel
+        val leftDirHint = headerNames.getOrNull(1)?.contains("left") == true || headerNames.getOrNull(1)?.contains("ldir") == true
+        val rightDirHint = headerNames.getOrNull(3)?.contains("right") == true || headerNames.getOrNull(3)?.contains("rdir") == true
+        if (leftDirHint && rightDirHint) return true
+
+        // Heuristic: column 1 and 3 are all 0/1 (directions), column 2 and 4 have values > 1 (strengths)
+        val col1Values = dataRows.mapNotNull { it.getOrNull(1)?.toDoubleOrNull() }
+        val col2Values = dataRows.mapNotNull { it.getOrNull(2)?.toDoubleOrNull() }
+        val col3Values = dataRows.mapNotNull { it.getOrNull(3)?.toDoubleOrNull() }
+        val col4Values = dataRows.mapNotNull { it.getOrNull(4)?.toDoubleOrNull() }
+
+        if (col1Values.isEmpty() || col2Values.isEmpty() || col3Values.isEmpty() || col4Values.isEmpty()) return false
+
+        val col1IsDirection = col1Values.all { it == 0.0 || it == 1.0 }
+        val col3IsDirection = col3Values.all { it == 0.0 || it == 1.0 }
+        val col2HasStrength = col2Values.any { it > 1.0 }
+        val col4HasStrength = col4Values.any { it > 1.0 }
+
+        return col1IsDirection && col3IsDirection && col2HasStrength && col4HasStrength
+    }
+
+    private fun parseDualChannel(
+        dataRows: List<List<String>>,
+        timeColumn: Int,
+        timeUnit: TimeUnit
+    ): List<ScriptAction> {
+        return dataRows.mapIndexedNotNull { index, row ->
+            val rawTime = row.getOrNull(timeColumn)?.toDoubleOrNull() ?: return@mapIndexedNotNull null
+            val rawLeftDir = row.getOrNull(1)?.toDoubleOrNull()
+            val rawLeftPos = row.getOrNull(2)?.toDoubleOrNull()
+            val rawRightDir = row.getOrNull(3)?.toDoubleOrNull()
+            val rawRightPos = row.getOrNull(4)?.toDoubleOrNull()
+
+            if (rawLeftDir == null || rawLeftPos == null || rawRightDir == null || rawRightPos == null) {
+                return@mapIndexedNotNull null
+            }
+
+            val atMs = when (timeUnit) {
+                TimeUnit.MILLISECONDS -> rawTime.roundToLong()
+                TimeUnit.SECONDS -> (rawTime * 1000.0).roundToLong()
+                TimeUnit.TENTHS_OF_SECONDS -> (rawTime * 100.0).roundToLong()
+            }
+
+            val leftPosition = rawLeftPos.roundToLong().toInt().coerceIn(0, 100)
+            val rightPosition = rawRightPos.roundToLong().toInt().coerceIn(0, 100)
+            val leftClockwise = rawLeftDir.toInt() == 1
+            val rightClockwise = rawRightDir.toInt() == 1
+
+            ScriptAction(
+                atMs = atMs.coerceAtLeast(0L),
+                position = leftPosition,
+                clockwise = leftClockwise,
+                rightPosition = rightPosition,
+                rightClockwise = rightClockwise
+            )
+        }
+    }
+
+    private fun parseSingleChannelAction(
         lineNumber: Int,
         row: List<String>,
         timeColumn: Int,

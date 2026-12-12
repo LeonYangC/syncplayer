@@ -34,7 +34,7 @@ class PreviewDeviceRepository : DeviceRepository {
         return Result.success(Unit)
     }
 
-    override suspend fun sendRotate(speed: Float, clockwise: Boolean): Result<Unit> {
+    override suspend fun sendRotate(speed: Float, clockwise: Boolean, rightSpeed: Float?, rightClockwise: Boolean?): Result<Unit> {
         _state.value = _state.value.copy(
             currentSpeed = speed.coerceIn(0f, 1f),
             clockwise = clockwise,

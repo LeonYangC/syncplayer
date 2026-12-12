@@ -11,7 +11,9 @@ data class MediaFile(
 data class ScriptAction(
     val atMs: Long,
     val position: Int,
-    val clockwise: Boolean? = null
+    val clockwise: Boolean? = null,
+    val rightPosition: Int? = null,
+    val rightClockwise: Boolean? = null
 )
 
 data class Script(
@@ -29,7 +31,8 @@ enum class ScriptFormat {
 data class DeviceInfo(
     val index: Int,
     val name: String,
-    val displayName: String
+    val displayName: String,
+    val rotateFeatureCount: Int = 0
 )
 
 data class DeviceState(

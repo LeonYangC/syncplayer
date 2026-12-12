@@ -25,6 +25,6 @@ interface DeviceRepository {
     fun startScanning(): Flow<List<DeviceInfo>>
     suspend fun connectDevice(deviceIndex: Int): Result<Unit>
     suspend fun disconnectDevice(): Result<Unit>
-    suspend fun sendRotate(speed: Float, clockwise: Boolean): Result<Unit>
+    suspend fun sendRotate(speed: Float, clockwise: Boolean, rightSpeed: Float? = null, rightClockwise: Boolean? = null): Result<Unit>
     suspend fun stop(): Result<Unit>
 }

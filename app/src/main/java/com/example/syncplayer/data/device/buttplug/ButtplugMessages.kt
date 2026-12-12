@@ -22,7 +22,7 @@ sealed class ButtplugMessage {
 data class RequestServerInfo(
     @SerialName("Id") override val id: Int,
     @SerialName("ClientName") val clientName: String,
-    @SerialName("MessageVersion") val messageVersion: Int = 3
+    @SerialName("MessageVersion") val messageVersion: Int = 2
 ) : ButtplugMessage()
 
 @Serializable
@@ -82,6 +82,14 @@ data class RotateCmd(
 ) : ButtplugMessage()
 
 @Serializable
+@SerialName("ScalarCmd")
+data class ScalarCmd(
+    @SerialName("Id") override val id: Int,
+    @SerialName("DeviceIndex") val deviceIndex: Int,
+    @SerialName("Scalars") val scalars: List<Scalar>
+) : ButtplugMessage()
+
+@Serializable
 @SerialName("StopDeviceCmd")
 data class StopDeviceCmd(
     @SerialName("Id") override val id: Int,
@@ -95,6 +103,10 @@ data class ErrorMsg(
     @SerialName("ErrorMessage") val errorMessage: String,
     @SerialName("ErrorCode") val errorCode: Int
 ) : ButtplugMessage()
+
+@Serializable
+@SerialName("Ok")
+data class Ok(@SerialName("Id") override val id: Int) : ButtplugMessage()
 
 @Serializable
 @SerialName("Ping")
@@ -126,6 +138,13 @@ data class Rotation(
     @SerialName("Index") val index: Int,
     @SerialName("Speed") val speed: Double,
     @SerialName("Clockwise") val clockwise: Boolean
+)
+
+@Serializable
+data class Scalar(
+    @SerialName("Index") val index: Int,
+    @SerialName("Scalar") val scalar: Double,
+    @SerialName("ActuatorType") val actuatorType: String
 )
 
 object ButtplugJson {
@@ -166,8 +185,10 @@ object ButtplugJson {
             is DeviceAdded -> "DeviceAdded" to json.encodeToJsonElement(DeviceAdded.serializer(), msg)
             is DeviceRemoved -> "DeviceRemoved" to json.encodeToJsonElement(DeviceRemoved.serializer(), msg)
             is RotateCmd -> "RotateCmd" to json.encodeToJsonElement(RotateCmd.serializer(), msg)
+            is ScalarCmd -> "ScalarCmd" to json.encodeToJsonElement(ScalarCmd.serializer(), msg)
             is StopDeviceCmd -> "StopDeviceCmd" to json.encodeToJsonElement(StopDeviceCmd.serializer(), msg)
             is ErrorMsg -> "Error" to json.encodeToJsonElement(ErrorMsg.serializer(), msg)
+            is Ok -> "Ok" to json.encodeToJsonElement(Ok.serializer(), msg)
             is Ping -> "Ping" to json.encodeToJsonElement(Ping.serializer(), msg)
         }
         val wrapped = buildJsonObject {
@@ -194,8 +215,10 @@ object ButtplugJson {
             "DeviceAdded" -> json.decodeFromJsonElement(DeviceAdded.serializer(), bodyJson)
             "DeviceRemoved" -> json.decodeFromJsonElement(DeviceRemoved.serializer(), bodyJson)
             "RotateCmd" -> json.decodeFromJsonElement(RotateCmd.serializer(), bodyJson)
+            "ScalarCmd" -> json.decodeFromJsonElement(ScalarCmd.serializer(), bodyJson)
             "StopDeviceCmd" -> json.decodeFromJsonElement(StopDeviceCmd.serializer(), bodyJson)
             "Error" -> json.decodeFromJsonElement(ErrorMsg.serializer(), bodyJson)
+            "Ok" -> json.decodeFromJsonElement(Ok.serializer(), bodyJson)
             "Ping" -> json.decodeFromJsonElement(Ping.serializer(), bodyJson)
             else -> throw IllegalStateException("Unknown Buttplug message type: $typeName")
         }
